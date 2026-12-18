@@ -18,6 +18,9 @@ import urllib.error, urllib.request
 
 BASE = os.environ.get("PLACSP_BASE", "https://contrataciondelsectorpublico.gob.es/sindicacion/sindicacion_643").rstrip("/")
 PLANTILLA = "licitacionesPerfilesContratanteCompleto3_{a:04d}{m:02d}.zip"
+PLANTILLA_ANUAL = "licitacionesPerfilesContratanteCompleto3_{a:04d}.zip"
+# Verificado: hay zips mensuales desde enero de 2018; hasta 2017 solo hay zip anual (el mensual devuelve una página HTML de error)
+PRIMER_ANIO_MENSUAL = 2018
 CONTACTO = os.environ.get("PLACSP_CONTACTO", "").strip()
 UA = "RadarFinanciacion-extractor/0.1 (proyecto abierto sin animo de lucro" + (f"; contacto: {CONTACTO}" if CONTACTO else "") + ")"
 PAUSA_ENTRE_FICHEROS = float(os.environ.get("PLACSP_PAUSA", "5"))
@@ -107,8 +110,10 @@ def main():
     os.makedirs(a.salida, exist_ok=True)
     hoy = dt.date.today()
     errores, resumen, fallos = 0, [], []
-    for m in meses(a.anio, a.mes):
-        nombre = f"{a.anio:04d}{m:02d}"
+    if a.anio < PRIMER_ANIO_MENSUAL and a.mes:
+        print(f"Aviso: antes de {PRIMER_ANIO_MENSUAL} solo hay zip anual; se descarga el año entero y se ignora --mes")
+    for m in (meses(a.anio, a.mes) if a.anio >= PRIMER_ANIO_MENSUAL else [0]):
+        nombre = f"{a.anio:04d}{m:02d}" if m else f"{a.anio:04d}"
         zip_ruta, meta_ruta = os.path.join(a.salida, nombre + ".zip"), os.path.join(a.salida, nombre + ".meta.json")
         # un mes pasado ya completo no se vuelve a bajar; el mes en curso y el anterior se refrescan (se publican a diario)
         reciente = (a.anio, m) >= ((hoy.replace(day=1) - dt.timedelta(days=1)).year, (hoy.replace(day=1) - dt.timedelta(days=1)).month)
@@ -118,7 +123,7 @@ def main():
                     print(f"{nombre}: ya completo, se omite"); resumen.append((nombre, "omitido")); continue
             except Exception:
                 pass
-        url = f"{BASE}/{PLANTILLA.format(a=a.anio, m=m)}"
+        url = f"{BASE}/{(PLANTILLA.format(a=a.anio, m=m) if m else PLANTILLA_ANUAL.format(a=a.anio))}"
         print(f"{nombre}: descargando {url}", flush=True)
         tmp, t0 = zip_ruta + ".tmp", time.time()
         try:
@@ -133,7 +138,7 @@ def main():
             if errores > MAX_ERRORES:
                 print("PARADA: demasiados errores"); sys.exit(3)
             continue
-        meta = {"mes": nombre, "url": url, "estado_http": estado, "descargado": ahora(), "segundos": round(time.time() - t0, 1),
+        meta = {"periodo": "mes" if m else "año", "mes": nombre, "url": url, "estado_http": estado, "descargado": ahora(), "segundos": round(time.time() - t0, 1),
                 "bytes": n, "sha256": sha or None, "etag": cab.get("etag"), "last_modified": cab.get("last-modified"),
                 "origen": "Ministerio de Hacienda, Plataforma de Contratación del Sector Público"}
         if estado >= 500:
