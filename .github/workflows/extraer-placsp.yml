@@ -1,0 +1,105 @@
+name: Extraer en bruto la PLACSP
+
+on:
+  workflow_dispatch:
+    inputs:
+      anio:
+        description: "Año (2012-2026)"
+        required: true
+        default: "2012"
+        type: string
+      mes:
+        description: "Un solo mes (1-12). Vacío = todo el año"
+        required: false
+        default: "1"
+        type: string
+      prueba:
+        description: "SI = prueba (no publica nada: deja un artefacto de 1 día). NO = extracción real a la Release 'placsp'"
+        required: true
+        default: "SI"
+        type: choice
+        options: ["SI", "NO"]
+      confirmo_publico:
+        description: "Solo para extracción real: escribe SI. La Release es PÚBLICA y el XML en bruto incluye adjudicatarios personas físicas sin enmascarar"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: placsp-extraccion       # una sola descarga a la vez
+  cancel-in-progress: false
+
+jobs:
+  extraer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Comprobar confirmación (solo extracción real)
+        if: ${{ inputs.prueba == 'NO' }}
+        run: |
+          if [ "${{ inputs.confirmo_publico }}" != "SI" ]; then
+            echo "Para una extracción real hay que escribir SI en 'confirmo_publico' (la Release es pública y el XML trae datos personales de adjudicatarios personas físicas)."
+            exit 1
+          fi
+
+      - name: Descargar lo ya extraído de ese año (para saltar meses completos)
+        if: ${{ inputs.prueba == 'NO' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p datos-placsp
+          gh release view placsp >/dev/null 2>&1 && \
+            gh release download placsp --pattern "${{ inputs.anio }}*.meta.json" --dir datos-placsp || true
+          ls -la datos-placsp
+
+      - name: Extraer
+        id: extraer
+        env:
+          PLACSP_CONTACTO: ${{ secrets.PLACSP_CONTACTO }}     # opcional
+        run: |
+          set +e
+          args=(--anio "${{ inputs.anio }}")
+          [ -n "${{ inputs.mes }}" ] && args+=(--mes "${{ inputs.mes }}")
+          python3 scripts/extraer_placsp.py "${args[@]}"
+          echo "codigo=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Tamaños y velocidad (resumen)
+        run: |
+          ls -la datos-placsp || true
+          for f in datos-placsp/*.meta.json; do [ -f "$f" ] && python3 -c "import json,sys;m=json.load(open('$f'));print(m['mes'],m.get('bytes'),'bytes',m.get('segundos'),'s',m.get('entradas'),'entradas',m.get('anulaciones'),'anulaciones')"; done || true
+
+      - name: Prueba - guardar como artefacto (1 día)
+        if: ${{ inputs.prueba == 'SI' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: prueba-placsp-${{ inputs.anio }}${{ inputs.mes }}
+          path: datos-placsp/
+          retention-days: 1
+
+      - name: Subir a la Release "placsp"
+        if: ${{ inputs.prueba == 'NO' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view placsp >/dev/null 2>&1 || gh release create placsp --title "PLACSP en bruto" \
+            --notes "Zips mensuales de licitaciones tal como los publica la Plataforma de Contratación del Sector Público. Origen de los datos: Ministerio de Hacienda. Proyecto no oficial."
+          for f in datos-placsp/${{ inputs.anio }}*.zip; do
+            [ -f "$f" ] || continue
+            tam=$(stat -c %s "$f")
+            if [ "$tam" -gt 2000000000 ]; then
+              echo "::warning::$f pesa $tam bytes (> 2 GB): no cabe en una Release. No se sube."
+              continue
+            fi
+            gh release upload placsp "$f" "${f%.zip}.meta.json" --clobber
+          done
+
+      - name: Resultado
+        run: |
+          echo "código de salida del extractor: ${{ steps.extraer.outputs.codigo }}"
+          [ "${{ steps.extraer.outputs.codigo }}" = "0" ] || { echo "El extractor se detuvo (ver registro). Lo descargado se ha guardado."; exit 1; }
