@@ -1,0 +1,95 @@
+name: Extraer todos los años de la PLACSP (temporal)
+
+# Genera un artefacto por año con los zips mensuales y sus .meta.json. NO publica nada en ninguna Release.
+# Los artefactos caducan a los N días (retención): hay que descargarlos antes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      anio_desde:
+        description: "Primer año (2012 en adelante)"
+        required: true
+        default: "2012"
+        type: string
+      anio_hasta:
+        description: "Último año"
+        required: true
+        default: "2026"
+        type: string
+      retencion_dias:
+        description: "Días que se conservan los artefactos (1-90). Descárgalos antes de que caduquen"
+        required: true
+        default: "5"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: placsp-extraccion       # una sola descarga a la vez, también frente al otro flujo de la PLACSP
+  cancel-in-progress: false
+
+jobs:
+  anios:
+    runs-on: ubuntu-latest
+    outputs:
+      lista: ${{ steps.l.outputs.lista }}
+    steps:
+      - id: l
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          d, h = int("${{ inputs.anio_desde }}"), int("${{ inputs.anio_hasta }}")
+          assert 2012 <= d <= h, "rango de años no válido"
+          print("lista=" + json.dumps(list(range(d, h + 1))))
+          PY
+
+  extraer:
+    needs: anios
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    strategy:
+      max-parallel: 1            # de uno en uno: respeta al servidor
+      fail-fast: true            # si un año se detiene (403/429, errores), no se lanzan los siguientes
+      matrix:
+        anio: ${{ fromJSON(needs.anios.outputs.lista) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extraer el año
+        id: extraer
+        env:
+          PLACSP_CONTACTO: ${{ secrets.PLACSP_CONTACTO }}     # opcional
+        run: |
+          set +e
+          python3 scripts/extraer_placsp.py --anio "${{ matrix.anio }}"
+          echo "codigo=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Resumen de tamaños y tiempos
+        if: always()
+        run: |
+          ls -la datos-placsp || true
+          python3 - <<'PY'
+          import glob, json
+          t = 0
+          for f in sorted(glob.glob("datos-placsp/*.meta.json")):
+              m = json.load(open(f)); t += m.get("bytes") or 0
+              print(m["mes"], m.get("bytes"), "bytes", m.get("segundos"), "s", m.get("entradas"), "entradas", m.get("anulaciones"), "anulaciones", "zip_ok=%s" % m.get("zip_ok"))
+          print("total %.1f MB" % (t / 1e6))
+          PY
+
+      - name: Guardar como artefacto (temporal)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: placsp-${{ matrix.anio }}
+          path: datos-placsp/
+          retention-days: ${{ fromJSON(inputs.retencion_dias) }}
+          compression-level: 0       # los zips ya están comprimidos
+          if-no-files-found: ignore
+
+      - name: Resultado
+        run: |
+          echo "código de salida del extractor: ${{ steps.extraer.outputs.codigo }}"
+          [ "${{ steps.extraer.outputs.codigo }}" = "0" ] || { echo "El extractor se detuvo o hubo fallos (ver registro). Lo descargado se ha guardado."; exit 1; }
